@@ -41,16 +41,17 @@ import (
 // Typeface is an immutable font face. The zero value is not useful; use NewTypefaceFromData or EmptyTypeface. A nil
 // *Typeface passed to NewFont is replaced by the empty typeface, which has no glyphs.
 type Typeface struct {
-	os2             *tables.Os2
-	face            *tsfont.Face // nil only for the empty typeface
-	bitmapFace      *tsfont.Face // the bitmap-strike lane's own Face; created on first use, guarded by faceMu
-	post            *tables.Post
-	hhea            *tables.Hhea
-	colr0BadGlyphs  map[tables.GlyphID]struct{} // base glyphs whose COLRv0 layer range is out of bounds (nil normally)
-	familyName      string
-	postScriptName  string // name ID 6 (FT_Get_Postscript_Name)
-	data            []byte // the raw font-file bytes (what FontData returns)
-	palette         []colorcore.Color
+	os2            *tables.Os2
+	face           *tsfont.Face // nil only for the empty typeface
+	bitmapFace     *tsfont.Face // the bitmap-strike lane's own Face; created on first use, guarded by faceMu
+	post           *tables.Post
+	hhea           *tables.Hhea
+	colr0BadGlyphs map[tables.GlyphID]struct{} // base glyphs whose COLRv0 layer range is out of bounds (nil normally)
+	familyName     string
+	postScriptName string // name ID 6 (FT_Get_Postscript_Name)
+	data           []byte // the raw font-file bytes (what FontData returns)
+	palette        []colorcore.Color
+	seacState
 	hinting         typefaceHinting
 	head            tables.Head
 	nGlyphs         int
@@ -159,18 +160,36 @@ func (t *Typeface) faceHAdvance(gid opentype.GID) float32 {
 }
 
 // faceGlyphExtents returns the glyph extents (control box) for gid under the face lock.
+//
+// A CFF glyph that measures as nothing is measured again from its outline, because it may be an accented character
+// composed with the endchar operator: go-text reports no box for one, and an empty box zaps the glyph before it is ever
+// rasterized. See seac.go.
 func (t *Typeface) faceGlyphExtents(gid opentype.GID) (tsfont.GlyphExtents, bool) {
 	t.faceMu.Lock()
-	defer t.faceMu.Unlock()
-	return t.face.GlyphExtents(gid)
+	ext, ok := t.face.GlyphExtents(gid)
+	t.faceMu.Unlock()
+	if ok && ext.Width == 0 && ext.Height == 0 && t.hasCFF {
+		if box, boxOK := outlineControlBox(t, uint16(gid)); boxOK {
+			return box, true
+		}
+	}
+	return ext, ok
 }
 
 // faceGlyphOutline returns gid's raw 'glyf'/'CFF ' outline under the face lock, bypassing GlyphData's bitmap/SVG/COLR
 // preference. It is the only outline accessor: see glyphOutlinePath for why the preference order is never wanted here.
 func (t *Typeface) faceGlyphOutline(gid opentype.GID) (tsfont.GlyphOutline, bool) {
 	t.faceMu.Lock()
-	defer t.faceMu.Unlock()
-	return t.face.GlyphDataOutline(gid)
+	out, ok := t.face.GlyphDataOutline(gid)
+	t.faceMu.Unlock()
+	// An outline with nothing in it may be an accented character the font draws by composition rather than as an
+	// outline of its own, which go-text does not assemble. See seac.go.
+	if len(out.Segments) == 0 {
+		if composed, cOK := t.seacOutline(gid); cOK {
+			return composed, true
+		}
+	}
+	return out, ok
 }
 
 // faceNominalGlyph maps ch through the face's cmap under the face lock (the Face-level lookup caches).
@@ -380,6 +399,10 @@ func NewTypefaceFromData(data []byte, index int) (*Typeface, error) {
 	}
 	if raw, err2 := ld.RawTable(opentype.MustNewTag("CFF ")); err2 == nil && len(raw) > 0 {
 		t.hasCFF = true
+		// Kept for the accented-character composition in seac.go, which needs the charstrings themselves. This is a
+		// view into the font data the typeface already holds, not a second copy of it, and it is only ever parsed if a
+		// glyph of this face turns out to have no outline.
+		t.cffRaw = raw
 	}
 	// A variable font is one with an 'fvar' table defining at least one axis (FreeType's FT_HAS_MULTIPLE_MASTERS for an
 	// sfnt). The PDF backend draws these as filled paths, since embedding the font program would embed the default
