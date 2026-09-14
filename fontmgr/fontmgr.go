@@ -129,6 +129,13 @@ func (f *faceRec) styleName() string {
 	return info.StyleName
 }
 
+// fixedPitch reports whether the face is monospaced, from the table read rather than from the typeface. A face whose
+// description does not parse is not fixed-pitch, which is the answer an unloadable typeface would have given too.
+func (f *faceRec) fixedPitch() bool {
+	info, ok := f.faceInfo()
+	return ok && info.FixedPitch
+}
+
 // symbolPUAPage is the private-use page a symbol-encoded cmap (Microsoft platform 3, encoding 0) keys its characters
 // under: such a font carries nothing below U+F000, and every resolver duplicates the U+F000–U+F0FF range at
 // U+0000–U+00FF — Windows, HarfBuzz, and go-text's remaperSymbol, which is what Typeface.UnicharToGlyph and the cmap

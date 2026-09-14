@@ -21,6 +21,7 @@ package font
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -31,11 +32,12 @@ import (
 )
 
 // FaceInfo is the lightweight description of one face in a font file: the display family name, the style (subfamily)
-// name, and the resolved Style.
+// name, the resolved Style, and whether the face is fixed-pitch.
 type FaceInfo struct {
-	Family    string
-	StyleName string
-	Style     Style
+	Family     string
+	StyleName  string
+	Style      Style
+	FixedPitch bool
 }
 
 // DescribeFaceFile reads the description of face index within the font file at path without a full font parse (only the
@@ -80,12 +82,31 @@ func describeFace(src opentype.Resource, index int) (FaceInfo, error) {
 	}
 	var info FaceInfo
 	info.Style = computeStyle(os2, head)
+	if raw, err = ld.RawTable(opentype.MustNewTag("post")); err == nil {
+		info.FixedPitch = postIsFixedPitch(raw)
+	}
 	if raw, err = ld.RawTable(opentype.MustNewTag("name")); err == nil {
 		if name, _, err2 := tables.ParseName(raw); err2 == nil {
 			info.Family, info.StyleName = familyAndStyleNames(name, os2)
 		}
 	}
 	return info, nil
+}
+
+// postIsFixedPitch reads the post table's isFixedPitch flag straight out of the raw table, which is what the typeface
+// reports as IsFixedPitch.
+//
+// tables.ParsePost is not used, though the typeface uses it: version 2.0 of the table carries a glyph name for every
+// glyph in the font, and parsing one allocates that whole string list. Describing a face is what a font manager does to
+// its entire inventory, so a description that parsed post would cost the system's glyph names on every enumeration.
+// The flag itself is a fixed-offset word in the header that every version shares: version (4), italicAngle (4),
+// underlinePosition (2), underlineThickness (2), then isFixedPitch.
+func postIsFixedPitch(raw []byte) bool {
+	const isFixedPitchOffset = 12
+	if len(raw) < isFixedPitchOffset+4 {
+		return false
+	}
+	return binary.BigEndian.Uint32(raw[isFixedPitchOffset:]) != 0
 }
 
 // fsSelectionWWS is OS/2 fsSelection bit 8: the typographic family and subfamily names already delimit a WWS (weight,

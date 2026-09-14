@@ -13,6 +13,7 @@
 package font
 
 import (
+	"encoding/binary"
 	"fmt"
 	"os"
 	"slices"
@@ -234,4 +235,78 @@ func TestFaceRunesDataBoundsTheCmapWalk(t *testing.T) {
 	if got := len(FaceRunesData(roboto, 0)); got == 0 || got >= maxCmapEntries {
 		t.Errorf("Roboto covers %d runes, want a nonzero count well below the %d bound", got, maxCmapEntries)
 	}
+}
+
+// TestDescribeFaceFixedPitchMatchesTypeface is the invariant behind FaceInfo.FixedPitch: the font manager reports a
+// face's monospacedness from the description rather than from the typeface, so the two have to give the same answer
+// for the same bytes. The description reads the flag out of the raw post table instead of parsing one, and a parse is
+// the only thing that could have disagreed.
+func TestDescribeFaceFixedPitchMatchesTypeface(t *testing.T) {
+	for _, file := range []string{
+		"Roboto-Regular.ttf", "DejaVuSans.subset.ttf", "test.ttc", "cbdt.ttf", "colr.ttf", "sbix.ttf",
+	} {
+		data := readTestFont(t, file)
+		for index := 0; ; index++ {
+			tf, err := NewTypefaceFromData(data, index)
+			if err != nil {
+				break
+			}
+			info, err := DescribeFaceData(data, index)
+			if err != nil {
+				t.Errorf("%s[%d]: describe: %v", file, index, err)
+				continue
+			}
+			if info.FixedPitch != tf.IsFixedPitch() {
+				t.Errorf("%s[%d]: described fixedPitch = %v, typeface says %v",
+					file, index, info.FixedPitch, tf.IsFixedPitch())
+			}
+		}
+	}
+}
+
+// TestDescribeFaceReadsAFixedPitchFlag covers the true answer, which none of the test fonts carries: the flag is set in
+// a copy of one of them and both readers are asked again. Patching the table rather than vendoring a monospaced font
+// keeps the two answers derived from the very same bytes, which is what the agreement is about.
+func TestDescribeFaceReadsAFixedPitchFlag(t *testing.T) {
+	patched := slices.Clone(readTestFont(t, "Roboto-Regular.ttf"))
+	off, ok := tableOffset(patched, "post")
+	if !ok {
+		t.Fatal("Roboto-Regular.ttf has no post table")
+	}
+	// isFixedPitch is the 32-bit word at offset 12 of the post table header.
+	binary.BigEndian.PutUint32(patched[off+12:], 1)
+
+	info, err := DescribeFaceData(patched, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.FixedPitch {
+		t.Error("the described face should be fixed-pitch")
+	}
+	tf, err := NewTypefaceFromData(patched, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tf.IsFixedPitch() {
+		t.Error("the typeface should agree")
+	}
+}
+
+// tableOffset finds a table's offset in an sfnt file's table directory: a 12-byte header, then a 16-byte record per
+// table holding the tag, a checksum, the offset and the length.
+func tableOffset(data []byte, tag string) (int, bool) {
+	if len(data) < 12 {
+		return 0, false
+	}
+	count := int(binary.BigEndian.Uint16(data[4:]))
+	for i := range count {
+		rec := 12 + i*16
+		if rec+16 > len(data) {
+			return 0, false
+		}
+		if string(data[rec:rec+4]) == tag {
+			return int(binary.BigEndian.Uint32(data[rec+8:])), true
+		}
+	}
+	return 0, false
 }

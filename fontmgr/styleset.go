@@ -37,6 +37,19 @@ func (s *StyleSet) Style(index int) (style font.Style, name string) {
 	return s.faces[index].style(), s.faces[index].styleName()
 }
 
+// FixedPitch reports whether the index-th face is monospaced, and false for an out-of-range index.
+//
+// It answers what CreateTypeface(index).IsFixedPitch() answers, but from the lightweight table read rather than by
+// loading the typeface. That distinction is the whole point of having it: a typeface is cached with the font file
+// inside it for the life of the manager, so asking every face in a system inventory this question through
+// CreateTypeface retains every font on the machine -- which, on an ordinary Linux desktop, is gigabytes.
+func (s *StyleSet) FixedPitch(index int) bool {
+	if index < 0 || index >= len(s.faces) {
+		return false
+	}
+	return s.faces[index].fixedPitch()
+}
+
 // CreateTypeface returns the index-th face's typeface; nil out of range or when the face no longer loads.
 func (s *StyleSet) CreateTypeface(index int) *font.Typeface {
 	if index < 0 || index >= len(s.faces) {
