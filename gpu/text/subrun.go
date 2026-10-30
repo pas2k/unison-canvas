@@ -18,6 +18,7 @@ package text
 
 import (
 	"math"
+	"slices"
 	"sync"
 
 	"github.com/richardwilkes/canvas/canvas"
@@ -451,6 +452,35 @@ type rejectedGlyph struct {
 	glyphID  uint16
 }
 
+// subRunScratch holds MakeSubRuns' working buffers. They are refilled for every run and never outlive the call: each
+// sub-run copies what it keeps out of them, so one set serves every call in turn.
+type subRunScratch struct {
+	accepted        []acceptedGlyph
+	rejected        []rejectedGlyph
+	sourceGlyphs    []uint16
+	sourcePositions []geom.Point
+}
+
+// subRunScratchPool hands each MakeSubRuns call a subRunScratch, so that turning a blob into sub-runs does not
+// allocate four buffers for it every time it is drawn.
+var subRunScratchPool = sync.Pool{New: func() any { return &subRunScratch{} }}
+
+// maxPooledScratchGlyphs bounds the buffers a pooled subRunScratch keeps, so that one huge run does not pin its
+// buffers for the life of the process.
+const maxPooledScratchGlyphs = 1 << 14
+
+// putSubRunScratch returns the buffers, as the call left them, to the pool.
+func putSubRunScratch(scratch *subRunScratch, accepted []acceptedGlyph, rejected []rejectedGlyph, sourceGlyphs []uint16,
+	sourcePositions []geom.Point,
+) {
+	if max(cap(accepted), cap(rejected), cap(sourceGlyphs), cap(sourcePositions)) > maxPooledScratchGlyphs {
+		return
+	}
+	scratch.accepted, scratch.rejected = accepted[:0], rejected[:0]
+	scratch.sourceGlyphs, scratch.sourcePositions = sourceGlyphs[:0], sourcePositions[:0]
+	subRunScratchPool.Put(scratch)
+}
+
 func acceptedPositionsAndIDs(accepted []acceptedGlyph) ([]geom.Point, []font.PackedGlyphID) {
 	positions := make([]geom.Point, len(accepted))
 	packedIDs := make([]font.PackedGlyphID, len(accepted))
@@ -704,10 +734,12 @@ func MakeSubRuns(glyphRunList *textblob.GlyphRunList, positionMatrix *geom.Matri
 	maxMaskSize := control.MaxSize()
 
 	maxGlyphRunSize := glyphRunList.MaxGlyphRunSize()
-	accepted := make([]acceptedGlyph, 0, maxGlyphRunSize)
-	rejected := make([]rejectedGlyph, 0, maxGlyphRunSize)
-	sourceGlyphs := make([]uint16, 0, maxGlyphRunSize)
-	sourcePositions := make([]geom.Point, 0, maxGlyphRunSize)
+	scratch := subRunScratchPool.Get().(*subRunScratch)
+	accepted := slices.Grow(scratch.accepted[:0], maxGlyphRunSize)
+	rejected := slices.Grow(scratch.rejected[:0], maxGlyphRunSize)
+	sourceGlyphs := slices.Grow(scratch.sourceGlyphs[:0], maxGlyphRunSize)
+	sourcePositions := slices.Grow(scratch.sourcePositions[:0], maxGlyphRunSize)
+	defer func() { putSubRunScratch(scratch, accepted, rejected, sourceGlyphs, sourcePositions) }()
 
 	glyphRunListLocation := glyphRunList.SourceBounds.Center()
 	scalerPaint := runPaint.ScalerPaint()

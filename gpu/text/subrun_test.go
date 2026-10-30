@@ -479,3 +479,51 @@ func TestPathSubRunConcurrentPathCreation(t *testing.T) {
 	c := canvas.NewForPixmap(raster.NewPixmap(64, 64))
 	sub.Draw(c, geom.Pt(0, 0), fillPaint(), nil)
 }
+
+// TestMakeSubRunsReusesScratch checks that turning a run into sub-runs allocates only what the sub-runs keep, and
+// that sub-runs made one after another do not share the buffers they were built in.
+func TestMakeSubRunsReusesScratch(t *testing.T) {
+	f := loadTestFont(t, "Roboto-Regular.ttf", 16)
+	first := runListForText(t, f, "Hello", geom.Pt(10, 20))
+	second := runListForText(t, f, "World", geom.Pt(10, 40))
+	positionMatrix := geom.IdentityMatrix()
+	control := noSDFTControl()
+	paint := fillPaint()
+
+	a := MakeSubRuns(first, &positionMatrix, paint, nil, control).SubRuns()[0].(*DirectMaskSubRun)
+	firstID, firstY := a.glyphs.glyphs[0].PackedID, a.vertexFiller.leftTop[0].Y
+	b := MakeSubRuns(second, &positionMatrix, paint, nil, control).SubRuns()[0].(*DirectMaskSubRun)
+	if a.glyphs.glyphs[0].PackedID != firstID || a.vertexFiller.leftTop[0].Y != firstY {
+		t.Fatal("the second run overwrote the first's glyphs")
+	}
+	if b.glyphs.glyphs[0].PackedID == firstID {
+		t.Fatal("the second run kept the first's glyphs")
+	}
+
+	// The container, the sub-run and its two copies of the glyphs and positions; the scratch is not among them.
+	if allocs := testing.AllocsPerRun(100, func() { MakeSubRuns(first, &positionMatrix, paint, nil, control) }); allocs > 8 {
+		t.Errorf("MakeSubRuns allocates %v times per call", allocs)
+	}
+}
+
+func BenchmarkMakeSubRuns(b *testing.B) {
+	data, err := os.ReadFile("../../font/testdata/Roboto-Regular.ttf")
+	if err != nil {
+		b.Fatal(err)
+	}
+	tf, err := font.NewTypefaceFromData(data, 0)
+	if err != nil {
+		b.Fatal(err)
+	}
+	f := font.NewFont(tf, 13, 1, 0)
+	blob := textblob.MakeFromText([]byte("the quick brown fox jumps over the lazy dog, again and again and again"), f,
+		font.TextEncodingUTF8)
+	list := textblob.NewGlyphRunBuilder().BlobToGlyphRunList(blob, geom.Pt(0, 20))
+	positionMatrix := geom.IdentityMatrix()
+	control := noSDFTControl()
+	paint := fillPaint()
+	b.ReportAllocs()
+	for b.Loop() {
+		MakeSubRuns(list, &positionMatrix, paint, nil, control)
+	}
+}
