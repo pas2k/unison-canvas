@@ -12,6 +12,30 @@
 // with its draws under the deferred-upload token protocol (see OpFlushState.IssueDrawToken). Trims: the color-space
 // xform for color emoji is identity, since color emoji and the destination are both sRGB; glyph allocation is ordinary
 // Go allocation; useGammaCorrectDistanceTable is constant false — sRGB destinations only.
+//
+// Allocation per draw, and what pooling it would take. The op pools in oppool.go cover the other draw ops, but a text
+// draw that hits the blob cache still heap-allocates about ten objects, and the atlas text op is where most of them
+// are. A client that redraws a screen of short runs every frame (a terminal, a code editor) pays this for every run,
+// so it adds up to tens of thousands of allocations a frame. Measured with -memprofilerate=1 on a cached blob:
+//   - MakeAtlasTextOp: the atlasTextGeometry, the one-element geometries slice, the AtlasTextOp itself, and the
+//     ProcessorSet from NewProcessorSetFromPaint. The op shell belongs in an opPool like fillRectOp's, with the
+//     geometry inline in the op for the single-geometry case and the slice only grown on combine; the ProcessorSet
+//     could live inline in the op as well, since the op is its only owner.
+//   - Finalize: newPorterDuffXP for the transfer processor and NewColorFragmentProcessorAnalysis. The analysis is
+//     scratch that dies with Finalize and could be a stack value; the srcOver XP for coverage-as-alpha is the same
+//     for every such draw and could be a shared immutable instance, as Skia's is.
+//   - OnPrepare: the regenerateDelegate closure, made per geometry. It only captures state, so a method value on a
+//     small struct held by the op, or passing state through RegenerateAtlas, removes it.
+//   - SurfaceDrawContext.DrawGlyphRunList: the atlasDelegate closure capturing sdc, clip and viewMatrix. A struct
+//     implementing AtlasDrawDelegate, kept on the draw context, would not allocate.
+//   - BlobRedrawCoordinator.findOrCreateBlob: positionMatrix escapes to the heap because a pointer to it reaches
+//     MakeBlobKey and CanReuse through interfaces. Passing it by value, or keying on the translation alone, keeps it
+//     on the stack.
+//
+// A cache miss adds the gpu/text side: SubRunContainer, DirectMaskSubRun, GlyphVector, vertex filler, the Blob and its
+// cache entry. Those are retained by the cache and so are not garbage unless the cache is missing on purpose, which
+// happens when a client builds a fresh textblob.Blob every frame: the cache is keyed by blob identity, so such a client
+// should keep its blobs between frames rather than expect the cache to help.
 
 package gl
 
@@ -340,6 +364,10 @@ func MakeAtlasTextOp(sdc *SurfaceDrawContext, subRun text.AtlasSubRun, clip Clip
 	// We don't have tight bounds on the glyph paths in device space. For the purposes of bounds we treat this as a set
 	// of non-AA rects rendered with a texture.
 	op.SetBounds(subRunDeviceBounds, HasAABloat(false), IsHairline(false))
+	// NewProcessorSetFromPaint moved the paint's processors into the op, and the color was read above, so the paint is
+	// dead here. Without this the pool behind MakePaint never gets a paint back from the text path, and every text
+	// draw allocates one.
+	recyclePaint(gpuPaint)
 	return clip, op
 }
 
